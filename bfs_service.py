@@ -19,7 +19,7 @@ PRESETS = {
     # stab_*: head stabiliser (each generated head registered onto its motion-compensated neighbours, 2 passes);
     # cm_smooth: colour-match parameters smoothed over +-2 frames. Same ad: added wobble -14 % shift / -20 % scale
     "best": dict(res=1024, href=768, key_step=1, taps=2, post_taps=3, post_w=0.8, post_thr=16.0, denoise=True,
-                 stab_iters=2, stab_taps=2, stab_w=0.8, cm_smooth=2.0),
+                 stab_iters=2, stab_taps=2, stab_w=0.8, cm_smooth=2.0, hair_taps=2, hair_w=0.85),
     # adaptive: small / far-away heads are generated at a smaller size (never below MIN_RES) - they are shrunk
     # to their on-screen size anyway, so the extra pixels cost GPU time without being visible
     "fast": dict(res=832, href=640, key_step=2, taps=2, adaptive=True),
@@ -27,7 +27,8 @@ PRESETS = {
     # ~40-55 % fewer GPU frames); in-between frames carry the key heads along the original motion. Least wobble,
     # but faint seams can appear in very fast head turns - use for calm footage
     "eco": dict(res=1024, href=768, key_step=8, prop=True, flow="raft", prop_thr=5.5, prop_gate=12.0, taps=2,
-                post_taps=3, post_w=0.8, post_thr=16.0, denoise=True, stab_iters=2, stab_taps=2, stab_w=0.8, cm_smooth=2.0),
+                post_taps=3, post_w=0.8, post_thr=16.0, denoise=True, stab_iters=2, stab_taps=2, stab_w=0.8, cm_smooth=2.0,
+                hair_taps=2, hair_w=0.85),
 }
 MIN_RES = 640
 EST_FACTOR = 2.0                     # real Modal bills were ~2x the plain per-frame estimate (cold starts, idle GPU time)
@@ -514,6 +515,14 @@ def _fa():
 
 
 def _download(url, path):
+    import shutil
+    if url.startswith("file://"):
+        url = url[7:]
+    if url.startswith(JOBS + "/"):              # already on the shared jobs volume (UI uploads): no HTTP round-trip
+        if os.path.isfile(url):
+            shutil.copyfile(url, path)
+            return
+        raise FileNotFoundError(url)
     import requests
     r = requests.get(url, timeout=120)
     r.raise_for_status()
@@ -546,12 +555,16 @@ def _target_embedding(fa, img):
 def preprocess(template_id: str, video_url: str, target_face_url: str):
     import cv2, numpy as np
     t0 = time.time()
+    jobs_vol.reload()
     d = f"{JOBS}/{template_id}"
     os.makedirs(d, exist_ok=True)
     _download(video_url, f"{d}/video.mp4")
-    _download(target_face_url, f"{d}/target.png")
     fa = _fa()
-    temb = _target_embedding(fa, cv2.imread(f"{d}/target.png"))
+    temb = None
+    if target_face_url:                          # optional: without it the largest/most stable face is followed
+        _download(target_face_url, f"{d}/target.png")
+        timg = cv2.imread(f"{d}/target.png")
+        temb = _target_embedding(fa, timg) if timg is not None else None
     cap = cv2.VideoCapture(f"{d}/video.mp4")
     fps = cap.get(cv2.CAP_PROP_FPS)
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -870,14 +883,252 @@ def swap_job(template_id: str, source_face_url: str, quality: str = "best", star
 
 
 # ----------------------------------------------------------------------------- HTTP API
+UI_HTML = r"""<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Head Swap</title>
+<style>
+:root{--bg:#0b1020;--card:#141b33;--line:#26304f;--txt:#e8ecff;--mut:#93a0c8;--acc:#5b8cff;--ok:#2ecc71;--err:#ff5c7a}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,"Segoe UI",Roboto,Arial;background:radial-gradient(1200px 600px at 20% -10%,#1b2a5a 0%,transparent 60%),var(--bg);color:var(--txt);min-height:100vh}
+.wrap{max-width:760px;margin:0 auto;padding:24px 16px 60px}
+h1{font-size:22px;margin:0 0 4px}
+.sub{color:var(--mut);margin:0 0 20px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin:0 0 14px}
+label{display:block;font-weight:600;margin:0 0 6px;font-size:14px}
+.hint{color:var(--mut);font-weight:400;font-size:12.5px}
+input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:#0e1530;color:var(--txt)}
+input[type=number],select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:#0e1530;color:var(--txt)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:560px){.row{grid-template-columns:1fr}}
+.preview{max-width:100%;max-height:180px;border-radius:10px;margin-top:10px;display:none}
+button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:11px;background:var(--acc);color:#fff;font-weight:700;font-size:16px;cursor:pointer}
+button:disabled{opacity:.55;cursor:not-allowed}
+#status{margin-top:2px;font-size:14px;color:var(--mut);min-height:20px;white-space:pre-wrap}
+#status b{color:var(--txt)}
+.bar{height:6px;background:#0e1530;border-radius:6px;overflow:hidden;margin-top:12px;display:none}
+.bar i{display:block;height:100%;width:35%;background:linear-gradient(90deg,transparent,var(--acc),transparent);animation:sl 1.2s linear infinite}
+@keyframes sl{from{transform:translateX(-120%)}to{transform:translateX(320%)}}
+#result{display:none}
+#result video{width:100%;border-radius:12px;background:#000;margin-top:10px}
+a.dl{display:inline-block;margin-top:12px;color:#0b1020;background:var(--ok);padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:700}
+.err{color:var(--err)}
+.foot{color:var(--mut);font-size:12.5px;text-align:center;margin-top:26px}
+.foot a{color:var(--acc)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>🎭 Head Swap</h1>
+<p class="sub">Video yüklə, yeni üz şəklini seç və başla. Nəticə hazır olanda bu səhifədə görünəcək.</p>
+
+<form id="f" class="card">
+  <label>1) Video <span class="hint">(mp4 / mov / webm)</span></label>
+  <input id="video" type="file" accept="video/*" required>
+  <video id="vprev" class="preview" controls muted playsinline></video>
+
+  <div class="row" style="margin-top:16px">
+    <div>
+      <label>2) Yeni üz / baş <span class="hint">(məcburi)</span></label>
+      <input id="source" type="file" accept="image/*" required>
+      <img id="sprev" class="preview" alt="">
+    </div>
+    <div>
+      <label>3) Videodakı hədəf üz <span class="hint">(opsional)</span></label>
+      <input id="target" type="file" accept="image/*">
+      <img id="tprev" class="preview" alt="">
+    </div>
+  </div>
+
+  <div class="row" style="margin-top:16px">
+    <div>
+      <label>Keyfiyyət</label>
+      <select id="quality">
+        <option value="best" selected>best — ən keyfiyyətli (tövsiyə)</option>
+        <option value="fast">fast — daha sürətli / ucuz</option>
+        <option value="eco">eco — keyframe rejimi</option>
+      </select>
+    </div>
+    <div>
+      <label>Maks. xərc (USD)</label>
+      <input id="maxcost" type="number" min="0.5" step="0.5" value="5">
+    </div>
+  </div>
+
+  <button id="go" type="submit">Başla</button>
+</form>
+
+<div class="card">
+  <div id="status">Hazır.</div>
+  <div class="bar" id="bar"><i></i></div>
+</div>
+
+<div class="card" id="result">
+  <label>Nəticə</label>
+  <video id="out" controls playsinline></video>
+  <a class="dl" id="dl" href="#" download>⬇️ Videonu yüklə</a>
+  <pre id="meta" class="hint" style="white-space:pre-wrap;margin-top:12px"></pre>
+</div>
+
+<p class="foot">API sənədləri: <a href="/docs">/docs</a> · <a href="/info">/info</a></p>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+let timer = null, started = 0;
+
+function preview(input, el) {
+  input.addEventListener('change', () => {
+    const f = input.files && input.files[0];
+    if (!f) { el.style.display = 'none'; return; }
+    el.src = URL.createObjectURL(f);
+    el.style.display = 'block';
+  });
+}
+preview($('#video'), $('#vprev'));
+preview($('#source'), $('#sprev'));
+preview($('#target'), $('#tprev'));
+
+async function upload(input) {
+  const fd = new FormData();
+  fd.append('file', input.files[0]);
+  const r = await fetch('/upload', { method: 'POST', body: fd });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || ('upload ' + r.status));
+  return r.json();
+}
+
+function setStatus(html, spin) {
+  $('#status').innerHTML = html;
+  $('#bar').style.display = spin ? 'block' : 'none';
+}
+
+function elapsed() {
+  const s = Math.round((Date.now() - started) / 1000);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+
+$('#f').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!$('#video').files[0] || !$('#source').files[0]) return;
+  $('#go').disabled = true;
+  $('#result').style.display = 'none';
+  try {
+    setStatus('⏫ Fayllar yüklənir...', true);
+    const v = await upload($('#video'));
+    const s = await upload($('#source'));
+    const t = $('#target').files[0] ? await upload($('#target')) : null;
+    setStatus('📤 Yükləndi. İşə salınır...', true);
+    const body = {
+      video_url: v.path,
+      source_face_url: s.path,
+      quality: $('#quality').value,
+      max_cost_usd: parseFloat($('#maxcost').value) || 5
+    };
+    if (t) body.target_face_url = t.path;
+    const r = await fetch('/swap-video', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || ('job ' + r.status));
+    started = Date.now();
+    poll(j.job_id);
+  } catch (err) {
+    setStatus('<span class="err">Xəta: ' + err.message + '</span>', false);
+    $('#go').disabled = false;
+  }
+});
+
+async function poll(id) {
+  try {
+    const r = await fetch('/jobs/' + encodeURIComponent(id));
+    const j = await r.json();
+    if (j.status === 'done') {
+      const res = j.result || {};
+      if (res.aborted || !res.download_url) {
+        setStatus('<span class="err">Dayandırıldı: ' + (res.reason || 'nəticə yoxdur') + '</span>', false);
+        $('#go').disabled = false;
+        return;
+      }
+      setStatus('✅ Hazırdır! (' + elapsed() + ')', false);
+      $('#out').src = res.download_url;
+      $('#dl').href = res.download_url;
+      $('#result').style.display = 'block';
+      const keep = ['quality', 'res', 'head_frames', 'key_frames', 'est_cost_usd', 'gpu_wall_s', 'total_s', 'blend_parts'];
+      $('#meta').textContent = keep.filter(k => res[k] !== undefined).map(k => k + ': ' + res[k]).join('\n');
+      $('#result').scrollIntoView({ behavior: 'smooth' });
+      $('#go').disabled = false;
+      return;
+    }
+    if (j.status === 'error') {
+      setStatus('<span class="err">Xəta: ' + (j.error || 'naməlum') + '</span>', false);
+      $('#go').disabled = false;
+      return;
+    }
+    setStatus('⏳ İşləyir... <b>' + elapsed() + '</b> (video uzunluğundan asılı olaraq 5–25 dəq)', true);
+    timer = setTimeout(() => poll(id), 4000);
+  } catch (err) {
+    setStatus('<span class="err">Əlaqə xətası: ' + err.message + '</span>', true);
+    timer = setTimeout(() => poll(id), 6000);
+  }
+}
+</script>
+</body>
+</html>"""
+
+
 @app.function(image=cpu_image, volumes={JOBS: jobs_vol}, secrets=[modal.Secret.from_name("bfs-api-token")], timeout=600)
 @modal.asgi_app(label="bfs-headswap-api")
 def web():
-    from fastapi import FastAPI, Header, HTTPException, Request
-    from fastapi.responses import FileResponse
+    from fastapi import FastAPI, Header, HTTPException, Request, UploadFile, File
+    from fastapi.responses import FileResponse, HTMLResponse
     api = FastAPI(title="BFS head-swap")
 
     REQUIRE_AUTH = False   # set True to require the Bearer token again
+
+    @api.get("/", response_class=HTMLResponse)
+    def root():
+        return UI_HTML
+
+    @api.get("/info")
+    def info():
+        return {
+            "service": "bfs-headswap-api",
+            "status": "ok",
+            "auth_required": REQUIRE_AUTH,
+            "docs": "/docs",
+            "endpoints": {
+                "POST /preprocess": "prepare a video template (video_url, target_face_url)",
+                "POST /swap": "run a video swap on a prepared template",
+                "POST /swap-video": "preprocess + swap in one call",
+                "POST /swap-image": "single-image swap",
+                "GET /jobs/{job_id}": "poll a job (done -> result.download_url)",
+            },
+        }
+
+    @api.post("/upload")
+    async def upload(file: UploadFile = File(...)):
+        ext = os.path.splitext(file.filename or "")[1].lower()
+        if ext not in (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".jpg", ".jpeg", ".png", ".webp"):
+            raise HTTPException(400, f"unsupported file type '{ext}'")
+        os.makedirs(f"{JOBS}/uploads", exist_ok=True)
+        nm = uuid.uuid4().hex + ext
+        dst = f"{JOBS}/uploads/{nm}"
+        size = 0
+        with open(dst, "wb") as fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 900 * 1024 * 1024:
+                    fh.close()
+                    os.remove(dst)
+                    raise HTTPException(413, "file too large (max 900 MB)")
+                fh.write(chunk)
+        jobs_vol.commit()
+        return {"path": dst, "url": f"/download/uploads/{nm}", "name": file.filename, "bytes": size}
 
     def auth(a):
         if REQUIRE_AUTH and a != f"Bearer {os.environ['API_TOKEN']}":
@@ -886,7 +1137,7 @@ def web():
     @api.post("/preprocess")
     def pre(body: dict, authorization: str = Header(None)):
         auth(authorization)
-        fc = preprocess.spawn(body["template_id"], body["video_url"], body["target_face_url"])
+        fc = preprocess.spawn(body["template_id"], body["video_url"], body.get("target_face_url", ""))
         return {"job_id": fc.object_id, "status": "running"}
 
     @api.post("/swap")
@@ -1077,6 +1328,7 @@ def _flow_maps(o_t, o_n, box, sc=0.5, method="farneback"):
 
 
 HEAD_CLASSES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17]   # skin..lips, hair, hat, earring, neck (not cloth)
+HAIR_CLASS = 13                                                          # "hair" in jonathandinu/face-parsing's id2label
 _SEG = {}
 
 
@@ -1099,8 +1351,8 @@ def _parse_labels(sess, bgr):
     return lg.argmax(0)
 
 
-def _head_region(sess, bgr, fx, fy, fw, fh, cap):
-    """soft mask (0..1, same size as bgr) of the head+hair that contains the target face centre"""
+def _head_region_parts(sess, bgr, fx, fy, fw, fh, cap):
+    """soft mask (0..1, same size as bgr) of the head+hair that contains the target face centre, and the hair part of it"""
     import cv2, numpy as np
     res = bgr.shape[0]
     lab = _parse_labels(sess, bgr)
@@ -1111,9 +1363,17 @@ def _head_region(sess, bgr, fx, fy, fw, fh, cap):
     core = np.zeros((512, 512), np.uint8)
     cv2.ellipse(core, (int(fx * sc), int(fy * sc)), (max(2, int(0.30 * fw * sc)), max(2, int(0.30 * fh * sc))), 0, 0, 360, 1, -1)
     keep = np.unique(cc[(core > 0) & (cc > 0)])
-    m = np.isin(cc, keep).astype(np.float32) if len(keep) else np.zeros((512, 512), np.float32)
+    kept = np.isin(cc, keep).astype(np.uint8) if len(keep) else np.zeros((512, 512), np.uint8)
+    m = kept.astype(np.float32)
     m = cv2.GaussianBlur(m, (0, 0), 1.5)
-    return cv2.resize(m, (res, res), interpolation=cv2.INTER_LINEAR)
+    hair = ((lab == HAIR_CLASS).astype(np.uint8) * kept).astype(np.float32)
+    hair = cv2.GaussianBlur(hair, (0, 0), 1.5)
+    return (cv2.resize(m, (res, res), interpolation=cv2.INTER_LINEAR),
+            cv2.resize(hair, (res, res), interpolation=cv2.INTER_LINEAR))
+
+
+def _head_region(sess, bgr, fx, fy, fw, fh, cap):
+    return _head_region_parts(sess, bgr, fx, fy, fw, fh, cap)[0]
 
 
 TIGHT = dict(ax=0.72, ay=0.90, dy=0.24, fe=0.08)
@@ -1136,6 +1396,7 @@ def _swap2_impl(template_id: str, source_face_url: str, start_frame: int = 0, ma
                 gpu_only: bool = False, core: list = None, out_name: str = "",
                 post_taps: int = 0, post_thr: float = 14.0, post_w: float = 0.6,
                 stab_iters: int = 0, stab_taps: int = 2, stab_w: float = 0.8, cm_smooth: float = 0.0,
+                hair_taps: int = 0, hair_w: float = 0.85,
                 prop: bool = False, flow: str = "farneback", prop_thr: float = 7.0, prop_sc: float = 0.5,
                 prop_gate: float = 25.0, track_sigma: float = 2.0, vae_up: bool = False, gen_res: int = 0):
     import cv2, numpy as np
@@ -1358,7 +1619,7 @@ def _swap2_impl(template_id: str, source_face_url: str, start_frame: int = 0, ma
                            "corr_scale_rms_pct": round(float(np.sqrt((ca[:, 2] ** 2).mean()) * 100), 2)}
 
     # composite key frames, restricted to the head (tight ellipse x pixels the model really changed)
-    Kc, CM = {}, {}
+    Kc, CM, HA = {}, {}, {}
     k7 = np.ones((11, 11), np.uint8)
     if seg_mask:
         sess = _seg_session(seg_full)
@@ -1371,8 +1632,13 @@ def _swap2_impl(template_id: str, source_face_url: str, start_frame: int = 0, ma
             rb = meta["track"][i]["box"] or sm[i]
             fx, fy = res / 2 + sc_ * ((rb[0] + rb[2]) / 2 - cx_), res / 2 + sc_ * ((rb[1] + rb[3]) / 2 - cy_)
             capm = _head_mask(res, S_, w_, h_, bx, by, cx_, cy_, ax=1.0, ay=1.25, dy=0.2, fe=0.0) > 0.5
-            mo = _head_region(sess, crop, fx, fy, w_ * sc_, h_ * sc_, capm)
-            mg = _head_region(sess, outs[i], fx, fy, w_ * sc_, h_ * sc_, capm)
+            mo, ho = _head_region_parts(sess, crop, fx, fy, w_ * sc_, h_ * sc_, capm)
+            mg, hg = _head_region_parts(sess, outs[i], fx, fy, w_ * sc_, h_ * sc_, capm)
+            # hair pixels (original + generated) in full-frame coordinates: used by the hair-only temporal deflicker
+            if hair_taps:
+                invh = cv2.invertAffineTransform(M)
+                hairw = cv2.warpAffine(np.maximum(ho, hg), invh, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)
+                HA[i] = np.clip(hairw * 255.0, 0, 255).astype(np.uint8)   # uint8 keeps the per-slice memory low
             u = np.maximum(mo, mg)
             kd = int(0.010 * res) | 1
             u = cv2.dilate(u, np.ones((kd, kd), np.uint8))
@@ -1610,6 +1876,16 @@ def _swap2_impl(template_id: str, source_face_url: str, start_frame: int = 0, ma
             al = [_aligned(frames[i], frames[k], final[k], box) for k in nbs]
             base = final[i][by0:by1, bx0:bx1]
             new = base.astype(np.float32) * (1 - m) + blend_roi(base, al, thr=post_thr, weights=wts) * m
+            # hair-only temporal median: fine hair strands change on every generated frame (shimmer that the per-pixel
+            # threshold above rejects); a motion-aligned median over +-hair_taps frames removes the flicker while the
+            # face stays untouched
+            if hair_taps and i in HA:
+                near = [(k, a) for k, a in zip(nbs, al) if abs(k - i) <= hair_taps]
+                if near:
+                    stack = np.stack([base.astype(np.float32)] + [a.astype(np.float32) for _, a in near], 0)
+                    med = np.median(stack, 0).astype(np.float32)
+                    hm = np.clip((HA[i][by0:by1, bx0:bx1].astype(np.float32) / 255.0) * hair_w, 0, 1)[..., None]
+                    new = new * (1 - hm) + med * hm
             f2 = final[i].copy()
             f2[by0:by1, bx0:bx1] = new.clip(0, 255).astype(np.uint8)
             final2[i] = f2
@@ -2325,8 +2601,8 @@ def swap_video(source_face_url: str, template_id: str = "", video_url: str = "",
     jobs_vol.reload()
     tid = template_id or uuid.uuid4().hex
     if not os.path.exists(f"{JOBS}/{tid}/track.json"):
-        if not (video_url and target_face_url):
-            raise RuntimeError("template not preprocessed: pass video_url and target_face_url")
+        if not video_url:
+            raise RuntimeError("template not preprocessed: pass video_url (+ optional target_face_url)")
         preprocess.remote(tid, video_url, target_face_url)
     r = swap_job.remote(tid, source_face_url, quality=quality, max_cost_usd=max_cost_usd, output_put_url=output_put_url)
     return r | {"template_id": tid, "quality": quality}

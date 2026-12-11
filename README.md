@@ -38,6 +38,12 @@ modal deploy bfs_service.py
 All calls that start work return `{"job_id": "...", "status": "running"}` immediately; poll `GET /jobs/{job_id}`.
 A finished job returns `result.output` and a ready-to-use `result.download_url`.
 
+### Web UI
+Open the deployed URL in a browser (`https://<workspace>--bfs-headswap-api.us-east.modal.run/`). Pick a video, the
+new face (required) and optionally a crop of the person to replace (otherwise the largest/most stable face is
+followed), choose `quality` + a cost cap and press **Başla**. The page uploads the files (`POST /upload`), starts
+`/swap-video`, polls the job and plays/downloads the result. `GET /info` returns the JSON endpoint list.
+
 ### Image
 ```bash
 curl -X POST "$BASE/swap-image" -H "Content-Type: application/json" \
@@ -155,6 +161,13 @@ the motion-compensated average of its neighbours, damped and clamped (max 3 % sh
 It adds ~3-5 min of CPU blending per video (parallel slices, `BLEND_PAD` raised to 10 frames).
 The face-detector based correction (`align_fix`) tested worse and stays off.
 
+**Hair shimmer fix (now in `best` and `eco`):** the generated hair strands change on every frame, and the per-pixel
+rejection threshold of the second smoothing pass (`post_thr`) treats those changes as real motion, so they were not
+smoothed. The hair pixels (face-parsing label 13, union of the original and the generated head) are now additionally
+filtered with a motion-aligned temporal **median** over +-2 frames (`hair_taps=2`, `hair_w=0.85`). A median removes
+per-frame flicker without the ghosting a plain average would cause, and it only touches the hair, so the face stays
+exactly as sharp as before. Set `hair_taps=0` to switch it off.
+
 No ghosting was visible in close-up eating shots. The second pass rejects neighbour pixels that do not match
 (fast motion, hands/food in front of the face), so it does not smear.
 
@@ -216,8 +229,8 @@ Steadier and cheaper (~$0.05 per clip), but expressions and likeness are worse, 
 
 ## Known limitations
 
-- Each frame's head is generated independently; in `best` the smoothing passes bring the head flicker to about the
-  level of the original footage, but very fine hair detail can still shimmer slightly.
+- Each frame's head is generated independently; in `best` the smoothing passes and the hair temporal median bring the
+  head flicker to about the level of the original footage, but very fine hair detail can still shimmer slightly.
 - In some side-profile frames a thin sliver of the old hair can remain at the very edge of the picture.
 - Very fast zooms / head turns can warp slightly in `fast` mode; use `"quality":"best"` for such footage.
 
